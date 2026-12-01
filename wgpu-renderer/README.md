@@ -244,6 +244,15 @@ Windows 11 and under WSL2 (Ubuntu). Single runs of `benchmark.py`, `rgba16float`
   Vulkan) and under WSLg (1 to 3 fps on llvmpipe, no crash).
 - **Under WSL2 wgpu sees no GPU**, only llvmpipe, so a WSL2 student renders in software:
   enough to pre-render sequences, too slow to drive interactively. Native Windows uses the GPU.
+- On other WSL2 set-ups (WSLg's Mesa d3d12 driver, e.g. Ubuntu 22.04 with an Intel Iris Xe) wgpu
+  also sees the GPU as an **OpenGL 4.1** adapter and picks it by default. OpenGL 4.1 cannot
+  render to `r32float` and wgpu cannot use storage buffers on it, so the renderer writes depth to
+  an `r32uint` target and reads the mesh from data textures (`textureLoad`), not storage
+  buffers. Both were checked on Mesa's llvmpipe made to look like that driver
+  (`MESA_GL_VERSION_OVERRIDE=4.1`, `MESA_GLSL_VERSION_OVERRIDE=410`,
+  `MESA_EXTENSION_OVERRIDE="-GL_ARB_compute_shader -GL_ARB_shader_image_load_store
+  -GL_ARB_ES3_1_compatibility"`, `REPLICA_ADAPTER=opengl`): all tests pass, and room_0 renders as
+  on an NVIDIA GPU but for a few dozen edge pixels in 16 million.
 - On an integrated GPU the textures count as process memory (4.3 GB); use `--atlas rgb9e5`
   on machines short of memory, at the price of a longer startup.
 - These runs were made before `--adapter` preferred a discrete GPU among several matches:

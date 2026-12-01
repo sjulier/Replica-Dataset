@@ -32,8 +32,15 @@ ATLAS_FORMATS = {
 #   sensor:  the reflected scene, as a depth sensor sees it (consistent with the colour)
 #   invalid: 0, as the dropouts of real sensors
 MIRROR_DEPTH_MODES = ("surface", "sensor", "invalid")
+# The depth target holds each pixel's float32 depth as its bits: r32float is not a renderable
+# colour format on every backend (OpenGL ES without EXT_color_buffer_float, e.g. WSL's), r32uint is.
+DEPTH_FORMAT = wgpu.TextureFormat.r32uint
 
 _DIR = os.path.dirname(__file__)
+# Width in texels of the data textures holding the mesh (positions, quads, adjacency,
+# object ids): one texel per vertex or face, so 4096 x 4096 = 16.7 M per sub-mesh.
+DATA_WIDTH = 4096
+
 _FRAME_BYTES = 160
 _MIRROR_BYTES = 224
 _NO_CLIP = np.array([0.0, 0.0, 0.0, 1.0])
@@ -180,8 +187,6 @@ class Renderer:
         self.device = self.adapter.request_device_sync(
             required_limits={
                 "max-texture-dimension-2d": lim["max-texture-dimension-2d"],
-                "max-storage-buffer-binding-size": lim["max-storage-buffer-binding-size"],
-                "max-buffer-size": lim["max-buffer-size"],
             }
         )
         self._make_pipeline(cull)
@@ -212,13 +217,14 @@ class Renderer:
             {"binding": 0, "visibility": wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT,
              "buffer": {"type": wgpu.BufferBindingType.uniform}},
         ])
-        storage = {"type": wgpu.BufferBindingType.read_only_storage}
+        floats = {"sample_type": wgpu.TextureSampleType.unfilterable_float}
+        uints = {"sample_type": wgpu.TextureSampleType.uint}
         self.mesh_layout = d.create_bind_group_layout(entries=[
             {"binding": 0, "visibility": wgpu.ShaderStage.FRAGMENT,
              "buffer": {"type": wgpu.BufferBindingType.uniform}},
-            {"binding": 1, "visibility": wgpu.ShaderStage.VERTEX, "buffer": storage},
-            {"binding": 2, "visibility": wgpu.ShaderStage.VERTEX, "buffer": storage},
-            {"binding": 3, "visibility": wgpu.ShaderStage.FRAGMENT, "buffer": storage},
+            {"binding": 1, "visibility": wgpu.ShaderStage.VERTEX, "texture": floats},
+            {"binding": 2, "visibility": wgpu.ShaderStage.VERTEX, "texture": uints},
+            {"binding": 3, "visibility": wgpu.ShaderStage.FRAGMENT, "texture": uints},
             {"binding": 4, "visibility": wgpu.ShaderStage.FRAGMENT,
              "texture": {"sample_type": wgpu.TextureSampleType.unfilterable_float}},
         ])
@@ -227,8 +233,7 @@ class Renderer:
             {"binding": 0, "visibility": wgpu.ShaderStage.VERTEX | frag,
              "buffer": {"type": wgpu.BufferBindingType.uniform}},
             {"binding": 1, "visibility": frag, "texture": {"sample_type": wgpu.TextureSampleType.float}},
-            {"binding": 2, "visibility": frag,
-             "texture": {"sample_type": wgpu.TextureSampleType.unfilterable_float}},
+            {"binding": 2, "visibility": frag, "texture": {"sample_type": wgpu.TextureSampleType.uint}},
             {"binding": 3, "visibility": frag, "texture": {"sample_type": wgpu.TextureSampleType.float}},
             {"binding": 4, "visibility": frag, "sampler": {"type": wgpu.SamplerBindingType.filtering}},
         ])
@@ -255,7 +260,7 @@ class Renderer:
                            "depth_compare": wgpu.CompareFunction.less},
             multisample=None,
             fragment={"module": module, "entry_point": "fs_clipped" if reflected else "fs_main",
-                      "targets": [{"format": color_format}, {"format": wgpu.TextureFormat.r32float}]},
+                      "targets": [{"format": color_format}, {"format": DEPTH_FORMAT}]},
         )
 
     def _mirror_pipeline(self, color_format: str, depth_pass: bool) -> object:
@@ -264,7 +269,7 @@ class Renderer:
         d, module = self.device, self._mirror_module
         if depth_pass:
             targets = [{"format": color_format, "write_mask": 0},
-                       {"format": wgpu.TextureFormat.r32float}]
+                       {"format": DEPTH_FORMAT}]
         else:
             blend = {
                 "color": {"src_factor": wgpu.BlendFactor.src_alpha,
@@ -274,7 +279,7 @@ class Renderer:
                           "operation": wgpu.BlendOperation.add},
             }
             targets = [{"format": color_format, "blend": blend},
-                       {"format": wgpu.TextureFormat.r32float, "write_mask": 0}]
+                       {"format": DEPTH_FORMAT, "write_mask": 0}]
         return d.create_render_pipeline(
             layout=d.create_pipeline_layout(bind_group_layouts=[self.mirror_layout]),
             vertex={"module": module, "entry_point": "vs_mirror", "buffers": []},
@@ -316,13 +321,32 @@ class Renderer:
             info = np.array([dim // scene.tile_size, 0, 0, 0], dtype=np.int32)
             group = d.create_bind_group(layout=self.mesh_layout, entries=[
                 {"binding": 0, "resource": {"buffer": buffer(info, wgpu.BufferUsage.UNIFORM)}},
-                {"binding": 1, "resource": {"buffer": buffer(sm.positions.astype(np.float32), wgpu.BufferUsage.STORAGE)}},
-                {"binding": 2, "resource": {"buffer": buffer(sm.quads, wgpu.BufferUsage.STORAGE)}},
-                {"binding": 3, "resource": {"buffer": buffer(sm.adjacency, wgpu.BufferUsage.STORAGE)}},
+                {"binding": 1, "resource": self._data_texture(
+                    np.pad(sm.positions.astype(np.float32), ((0, 0), (0, 1))), wgpu.TextureFormat.rgba32float)},
+                {"binding": 2, "resource": self._data_texture(sm.quads, wgpu.TextureFormat.rgba32uint)},
+                {"binding": 3, "resource": self._data_texture(sm.adjacency, wgpu.TextureFormat.rgba32uint)},
                 {"binding": 4, "resource": tex.create_view()},
             ])
             out.append(_GpuSubMesh(group, 6 * sm.quads.shape[0]))
         return out, tex_bytes
+
+    def _data_texture(self, rows: np.ndarray, fmt: str) -> object:
+        """A view of a 2D texture holding rows (N, 4) or (N,) of 4-byte values, one texel per
+        row, filled row-major DATA_WIDTH texels wide (read in ptex.wgsl with data_texel)."""
+        rows = np.ascontiguousarray(rows)
+        n = rows.shape[0]
+        per_texel = rows.itemsize * (rows.shape[1] if rows.ndim == 2 else 1)
+        width = min(DATA_WIDTH, self.device.limits["max-texture-dimension-2d"])
+        height = max(1, -(-n // width))
+        if height > self.device.limits["max-texture-dimension-2d"]:
+            raise ValueError(f"{n} mesh elements do not fit in a {width}x{width} data texture")
+        texels = np.zeros((height * width,) + rows.shape[1:], dtype=rows.dtype)
+        texels[:n] = rows
+        tex = self.device.create_texture(size=(width, height, 1), format=fmt,
+                                         usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST)
+        self.device.queue.write_texture({"texture": tex}, texels.tobytes(), {"bytes_per_row": width * per_texel},
+                                        (width, height, 1))
+        return tex.create_view()
 
     def _upload_mirrors(self, surfaces: list[MirrorSurface]) -> list[_GpuMirror]:
         d = self.device
@@ -347,7 +371,7 @@ class Renderer:
         size = (c.width, c.height, 1)
         rt = wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC
         self.color_tex = d.create_texture(size=size, format=wgpu.TextureFormat.rgba8unorm, usage=rt)
-        self.depth_out = d.create_texture(size=size, format=wgpu.TextureFormat.r32float, usage=rt)
+        self.depth_out = d.create_texture(size=size, format=DEPTH_FORMAT, usage=rt)
         self.zbuffer = d.create_texture(size=size, format=wgpu.TextureFormat.depth32float,
                                         usage=wgpu.TextureUsage.RENDER_ATTACHMENT)
 
@@ -357,7 +381,7 @@ class Renderer:
             d, size = self.device, (w, h, 1)
             rt = wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.TEXTURE_BINDING
             color = d.create_texture(size=size, format=wgpu.TextureFormat.rgba8unorm, usage=rt)
-            depth = d.create_texture(size=size, format=wgpu.TextureFormat.r32float, usage=rt)
+            depth = d.create_texture(size=size, format=DEPTH_FORMAT, usage=rt)
             zbuffer = d.create_texture(size=size, format=wgpu.TextureFormat.depth32float,
                                        usage=wgpu.TextureUsage.RENDER_ATTACHMENT)
             groups = [d.create_bind_group(layout=self.mirror_layout, entries=[
@@ -410,7 +434,7 @@ class Renderer:
 
     def draw(self, T_world_camera: np.ndarray, camera: Camera, color_tex, depth_tex, zbuffer_tex) -> None:
         """Render into the given targets (all camera-sized): colour in any format with a
-        pipeline from pipeline_for(), r32float depth, depth32float z-buffer."""
+        pipeline from pipeline_for(), DEPTH_FORMAT depth (a float32's bits), depth32float z-buffer."""
         if self.mirror_depth not in MIRROR_DEPTH_MODES:
             raise ValueError(f"mirror_depth must be one of {MIRROR_DEPTH_MODES}")
         T = np.asarray(T_world_camera, dtype=np.float64)
@@ -520,14 +544,12 @@ class Renderer:
                                             self._num_faces)
             layout = d.create_bind_group_layout(entries=[
                 {"binding": 0, "visibility": wgpu.ShaderStage.FRAGMENT,
-                 "buffer": {"type": wgpu.BufferBindingType.read_only_storage}}])
+                 "texture": {"sample_type": wgpu.TextureSampleType.uint}}])
             groups = []
             for faces in self._submesh_faces:
                 ids = face_object[faces] if faces is not None else face_object
-                buf = d.create_buffer_with_data(data=np.ascontiguousarray(ids.astype(np.uint32)).tobytes(),
-                                                usage=wgpu.BufferUsage.STORAGE)
                 groups.append(d.create_bind_group(layout=layout, entries=[
-                    {"binding": 0, "resource": {"buffer": buf}}]))
+                    {"binding": 0, "resource": self._data_texture(ids.astype(np.uint32), wgpu.TextureFormat.r32uint)}]))
             pipeline = d.create_render_pipeline(
                 layout=d.create_pipeline_layout(bind_group_layouts=[self.frame_layout, self.mesh_layout, layout]),
                 vertex={"module": self._module, "entry_point": "vs_main", "buffers": []},
