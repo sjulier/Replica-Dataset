@@ -2,10 +2,14 @@
 //
 // A port of ReplicaSDK/shaders/{mesh-ptex.*, atlas.glsl, mesh-depth.*} that needs
 // no geometry shader (unavailable on Metal / MoltenVK): the vertex shader pulls
-// each quad's corners from storage buffers and emits two triangles in the same
+// each quad's corners from data textures and emits two triangles in the same
 // order and with the same UVs as mesh-ptex.geom. Colour and metric depth are
 // written in one pass. fs_clipped is for mirror reflections: it drops fragments
 // behind the clip plane (gl_ClipDistance in the original).
+//
+// The mesh is read from 2D data textures with textureLoad, one texel per vertex or
+// face, row-major (see data_texel), not from storage buffers: wgpu cannot use storage
+// buffers on OpenGL 4.1, which is what WSL2's Mesa d3d12 driver offers.
 
 struct Frame {
     mvp: mat4x4<f32>,
@@ -27,13 +31,18 @@ struct SubMeshInfo {
 @group(0) @binding(0) var<uniform> frame: Frame;
 
 @group(1) @binding(0) var<uniform> sub: SubMeshInfo;
-@group(1) @binding(1) var<storage, read> positions: array<f32>;  // xyz per vertex
-@group(1) @binding(2) var<storage, read> quads: array<u32>;      // 4 indices per face
-@group(1) @binding(3) var<storage, read> adjacency: array<u32>;  // 4 entries per face
+@group(1) @binding(1) var positions: texture_2d<f32>;  // xyz (and 0) per vertex
+@group(1) @binding(2) var quads: texture_2d<u32>;      // 4 vertex indices per face
+@group(1) @binding(3) var adjacency: texture_2d<u32>;  // 4 entries per face
 @group(1) @binding(4) var atlas: texture_2d<f32>;
 
 // Object id per face, for fs_object only (see Renderer.render_objects).
-@group(2) @binding(0) var<storage, read> face_object: array<u32>;
+@group(2) @binding(0) var face_object: texture_2d<u32>;
+
+// Texel of element i in a data texture of the given width (row-major).
+fn data_texel(i: u32, width: u32) -> vec2<i32> {
+    return vec2<i32>(i32(i % width), i32(i / width));
+}
 
 // Triangle-strip order of mesh-ptex.geom (v1, v0, v2, v3) as a triangle list.
 var<private> CORNER: array<u32, 6> = array<u32, 6>(1u, 0u, 2u, 2u, 0u, 3u);
@@ -52,8 +61,9 @@ struct VsOut {
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     let face = vi / 6u;
     let corner = CORNER[vi % 6u];
-    let v = quads[face * 4u + corner];
-    let p = vec4<f32>(positions[3u * v], positions[3u * v + 1u], positions[3u * v + 2u], 1.0);
+    let q = textureLoad(quads, data_texel(face, textureDimensions(quads).x), 0);
+    let v = q[corner];
+    let p = vec4<f32>(textureLoad(positions, data_texel(v, textureDimensions(positions).x), 0).xyz, 1.0);
     var out: VsOut;
     out.clip = frame.mvp * p;
     out.uv = UV[corner];
@@ -91,7 +101,7 @@ struct Adj {
 };
 
 fn get_adj_face(face: i32, edge: i32) -> Adj {
-    let data = adjacency[u32(face * 4 + edge)];
+    let data = textureLoad(adjacency, data_texel(u32(face), textureDimensions(adjacency).x), 0)[edge];
     let f = data & FACE_MASK;
     return Adj(i32(f), i32(data >> ROTATION_SHIFT), f != FACE_MASK);
 }
@@ -213,7 +223,7 @@ fn fs_main(in: VsOut) -> FsOut {
 // The annotated object each pixel shows (0xFFFFFFFF where there is nothing).
 @fragment
 fn fs_object(in: VsOut) -> @location(0) u32 {
-    return face_object[in.face];
+    return textureLoad(face_object, data_texel(in.face, textureDimensions(face_object).x), 0).x;
 }
 
 // A separate entry point so that the main pass, without discard, keeps early depth testing.
